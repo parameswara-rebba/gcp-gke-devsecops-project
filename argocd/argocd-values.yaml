@@ -1,0 +1,15 @@
+# Small ArgoCD for a practice cluster:
+#   helm repo add argo https://argoproj.github.io/argo-helm
+#   helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace -f argocd/argocd-values.yaml
+dex:
+  enabled: false            # no SSO needed for practice
+notifications:
+  enabled: false
+applicationSet:
+  replicas: 1
+server:
+  replicas: 1
+repoServer:
+  replicas: 1
+redis-ha:
+  enabled: false

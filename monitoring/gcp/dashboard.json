@@ -1,0 +1,56 @@
+{
+  "displayName": "Tasky (Managed Prometheus)",
+  "mosaicLayout": {
+    "columns": 12,
+    "tiles": [
+      {
+        "width": 6, "height": 4, "xPos": 0, "yPos": 0,
+        "widget": {
+          "title": "Requests per second by status",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": { "prometheusQuery": "sum by (status) (rate(tasky_http_requests_total[5m]))" },
+              "plotType": "LINE"
+            }]
+          }
+        }
+      },
+      {
+        "width": 6, "height": 4, "xPos": 6, "yPos": 0,
+        "widget": {
+          "title": "p95 latency (seconds)",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": { "prometheusQuery": "histogram_quantile(0.95, sum by (le) (rate(tasky_http_request_seconds_bucket[5m])))" },
+              "plotType": "LINE"
+            }]
+          }
+        }
+      },
+      {
+        "width": 6, "height": 4, "xPos": 0, "yPos": 4,
+        "widget": {
+          "title": "5xx error ratio",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": { "prometheusQuery": "sum(rate(tasky_http_requests_total{status=~\"5..\"}[5m])) / sum(rate(tasky_http_requests_total[5m]))" },
+              "plotType": "LINE"
+            }]
+          }
+        }
+      },
+      {
+        "width": 6, "height": 4, "xPos": 6, "yPos": 4,
+        "widget": {
+          "title": "Tasks created (per minute)",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": { "prometheusQuery": "sum(rate(tasky_tasks_created_total[5m])) * 60" },
+              "plotType": "LINE"
+            }]
+          }
+        }
+      }
+    ]
+  }
+}

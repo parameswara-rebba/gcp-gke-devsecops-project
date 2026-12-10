@@ -1,0 +1,10 @@
+# Gitleaks config: default rules + allowlist for known-safe practice values.
+#   gitleaks detect --source . -v
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Practice placeholders"
+paths = [
+  '''terraform/terraform\.tfvars\.example''',
+]

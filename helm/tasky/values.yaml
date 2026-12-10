@@ -1,0 +1,50 @@
+# Defaults work on a local kind/minikube cluster. GKE overrides live in values-gcp.yaml.
+image:
+  tag: "local"
+  pullPolicy: IfNotPresent
+
+backend:
+  image:
+    repository: tasky-backend
+    digest: ""          # CI sets this on GKE (sha256:...)
+  replicas: 2
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits:   { cpu: 500m, memory: 256Mi }
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPU: 70
+
+frontend:
+  image:
+    repository: tasky-frontend
+    digest: ""
+  replicas: 2
+  resources:
+    requests: { cpu: 50m, memory: 32Mi }
+    limits:   { cpu: 200m, memory: 64Mi }
+
+redis:
+  enabled: true
+  image: docker.io/library/redis:7-alpine
+
+ingress:
+  enabled: true
+  className: nginx
+  host: tasky.localtest.me
+  annotations: {}
+
+# kube-prometheus-stack (self-managed Prometheus)
+serviceMonitor:
+  enabled: false
+  releaseLabel: monitoring
+
+# Google Cloud Managed Service for Prometheus
+podMonitoring:
+  enabled: false
+  interval: 30s
+
+networkPolicy:
+  enabled: false

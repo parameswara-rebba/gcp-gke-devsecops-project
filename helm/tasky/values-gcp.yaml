@@ -1,0 +1,35 @@
+# GKE overrides. ArgoCD uses values.yaml + this file.
+# CI (GitHub Actions) rewrites the image tag and digests below after every green main-branch build.
+image:
+  tag: "bootstrap"
+  pullPolicy: IfNotPresent
+
+backend:
+  image:
+    repository: REGION-docker.pkg.dev/PROJECT_ID/tasky/backend
+    digest: ""
+  autoscaling:
+    minReplicas: 1      # keep the bill small; raise for load tests
+    maxReplicas: 4
+
+frontend:
+  image:
+    repository: REGION-docker.pkg.dev/PROJECT_ID/tasky/frontend
+    digest: ""
+  replicas: 1
+
+# Default: no load balancer (saves ~$18/month). Use kubectl port-forward.
+# Set enabled: true for a public Google Cloud HTTP(S) load balancer.
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  annotations:
+    kubernetes.io/ingress.class: gce
+
+podMonitoring:
+  enabled: true
+  interval: 30s
+
+networkPolicy:
+  enabled: true

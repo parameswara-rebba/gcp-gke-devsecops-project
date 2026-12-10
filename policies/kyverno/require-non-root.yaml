@@ -1,0 +1,27 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-non-root
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: run-as-non-root
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              # Platform namespaces run third-party charts we don't control
+              namespaces: [kube-system, kube-public, kube-node-lease, local-path-storage, ingress-nginx, argocd, monitoring, kyverno]
+      validate:
+        message: "Pods must set securityContext.runAsNonRoot: true and containers must disable privilege escalation."
+        pattern:
+          spec:
+            securityContext:
+              runAsNonRoot: true
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: false

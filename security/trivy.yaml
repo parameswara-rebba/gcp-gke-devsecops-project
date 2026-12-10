@@ -1,0 +1,8 @@
+# Shared Trivy settings:  trivy image --config security/trivy.yaml <image>
+severity:
+  - CRITICAL
+  - HIGH
+exit-code: 1
+ignorefile: security/.trivyignore
+vulnerability:
+  ignore-unfixed: true

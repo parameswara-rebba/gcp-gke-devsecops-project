@@ -1,0 +1,8 @@
+Tasky {{ .Values.image.tag }} installed as release "{{ .Release.Name }}".
+{{- if and .Values.ingress.enabled .Values.ingress.host }}
+Open: http://{{ .Values.ingress.host }}
+{{- else if .Values.ingress.enabled }}
+Load balancer IP (takes ~5 min):  kubectl get ingress {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- else }}
+kubectl port-forward -n {{ .Release.Namespace }} svc/{{ .Release.Name }}-frontend 8080:80   then open http://localhost:8080
+{{- end }}

@@ -1,0 +1,253 @@
+name: CI (GCP)
+
+# Every gate must pass before an image is pushed, signed for Binary Authorization, and handed to ArgoCD:
+#
+#   secrets-scan ─┐
+#   sast ─────────┤
+#   deps-scan ────┼─> test ─> sonarqube (quality gate) ─> build-scan-push-attest ─> gitops-bump ─> ArgoCD ─> GKE
+#   iac-policy ───┘                                                                   (Binary Authorization
+#                                                                                       checks the attestation)
+#
+# Repo variables (Settings > Secrets and variables > Actions > Variables), all from `terraform output`:
+#   GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_CI_SA, BINAUTHZ_ATTESTOR, BINAUTHZ_KEY_VERSION
+# No JSON keys: authentication uses Workload Identity Federation (OIDC).
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["helm/tasky/values-gcp.yaml"]   # the gitops-bump commit must not retrigger CI
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/tasky
+
+jobs:
+  # ---------------- SECURITY GATE 1: secrets ----------------
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks (whole git history)
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 \
+            detect --source /repo --config /repo/.gitleaks.toml --redact -v
+
+  # ---------------- SECURITY GATE 2: SAST ----------------
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bandit (fail on medium+)
+        run: |
+          pip install bandit==1.8.6
+          bandit -r app/backend -c app/backend/bandit.yaml -ll
+      - name: Semgrep
+        run: |
+          pip install semgrep
+          semgrep scan --config p/python --config p/owasp-top-ten --config p/dockerfile --error app/
+
+  # ---------------- SECURITY GATE 3: dependencies ----------------
+  deps-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pip-audit
+        run: |
+          pip install pip-audit
+          pip-audit -r app/backend/requirements.txt --strict
+      - name: Trivy filesystem scan (vulns + secrets)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          trivy-config: security/trivy.yaml
+
+  # ---------------- SECURITY GATE 4: IaC + Kubernetes policy ----------------
+  iac-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hadolint
+        run: |
+          for f in app/backend/Dockerfile app/frontend/Dockerfile; do
+            docker run --rm -i hadolint/hadolint:v2.13.1 hadolint --failure-threshold error - < "$f"
+          done
+      - name: Trivy misconfiguration scan (Terraform, Helm, Dockerfiles)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: CRITICAL
+          exit-code: "1"
+          trivyignores: security/.trivyignore
+      - uses: azure/setup-helm@v4
+      - name: Render Helm chart exactly as ArgoCD will on GKE
+        run: |
+          helm lint helm/tasky -f helm/tasky/values-gcp.yaml
+          helm template tasky helm/tasky -n tasky -f helm/tasky/values-gcp.yaml > rendered.yaml
+      - name: Conftest (OPA)
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest:v0.62.0 verify -p policies/opa
+          docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest:v0.62.0 test rendered.yaml -p policies/opa
+      - name: Kyverno CLI (same policies the cluster enforces)
+        run: |
+          curl -sL https://github.com/kyverno/kyverno/releases/download/v1.15.1/kyverno-cli_v1.15.1_linux_x86_64.tar.gz | tar xz kyverno
+          ./kyverno apply policies/kyverno/ --resource rendered.yaml --policy-report 2>&1 | tee kyverno.txt
+          ! grep -Eq "fail: [1-9]" kyverno.txt
+
+  # ---------------- Build quality ----------------
+  test:
+    needs: [secrets-scan, sast, deps-scan, iac-policy]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: flake8 .
+      - name: Unit tests + coverage gate (>= 80%)
+        run: pytest --cov=. --cov-report=xml --cov-fail-under=80
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: app/backend/coverage.xml
+
+  # ---------------- SECURITY GATE 5: SonarQube / SonarCloud quality gate ----------------
+  sonarqube:
+    needs: test
+    runs-on: ubuntu-latest
+    # Enable with repo variable SONAR_ENABLED=true and secrets SONAR_TOKEN + SONAR_HOST_URL
+    if: ${{ vars.SONAR_ENABLED == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          path: app/backend
+      - uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+      - name: Wait for quality gate (red gate = failed build)
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # ---------------- SECURITY GATE 6: image scan, SBOM, push, Binary Authorization attestation ----------------
+  build-scan-push-attest:
+    needs: [test, sonarqube]
+    if: ${{ !failure() && !cancelled() }}   # runs when sonarqube is skipped
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write        # OIDC token for Workload Identity Federation
+    strategy:
+      matrix:
+        component: [backend, frontend]
+    env:
+      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/tasky/${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: app/${{ matrix.component }}
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          build-args: APP_VERSION=${{ github.sha }}
+      - name: Trivy image scan (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          trivy-config: security/trivy.yaml
+      - name: SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: cyclonedx
+          output: sbom-${{ matrix.component }}.json
+          exit-code: "0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ matrix.component }}
+          path: sbom-${{ matrix.component }}.json
+
+      # ---- everything below only runs on main, after every gate above is green ----
+      - name: Authenticate to Google Cloud (keyless)
+        if: github.event_name == 'push'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+        if: github.event_name == 'push'
+      - name: Push to Artifact Registry
+        if: github.event_name == 'push'
+        id: push
+        run: |
+          gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+          docker push "$IMAGE:$GITHUB_SHA"
+          DIGEST=$(gcloud artifacts docker images describe "$IMAGE:$GITHUB_SHA" --format='value(image_summary.digest)')
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Binary Authorization attestation ("this exact digest passed CI")
+        if: github.event_name == 'push'
+        run: |
+          gcloud beta container binauthz attestations sign-and-create \
+            --project="${{ vars.GCP_PROJECT_ID }}" \
+            --artifact-url="$IMAGE@${{ steps.push.outputs.digest }}" \
+            --attestor="${{ vars.BINAUTHZ_ATTESTOR }}" \
+            --keyversion="${{ vars.BINAUTHZ_KEY_VERSION }}"
+
+  # ---------------- GitOps: hand over to ArgoCD ----------------
+  gitops-bump:
+    needs: build-scan-push-attest
+    if: github.event_name == 'push' && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Pin tag + digests in values-gcp.yaml
+        run: |
+          set -euo pipefail
+          F=helm/tasky/values-gcp.yaml
+          BE=$(gcloud artifacts docker images describe "$REGISTRY/backend:$GITHUB_SHA" --format='value(image_summary.digest)')
+          FE=$(gcloud artifacts docker images describe "$REGISTRY/frontend:$GITHUB_SHA" --format='value(image_summary.digest)')
+          sed -i "s|REGION-docker.pkg.dev/PROJECT_ID|${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}|g" "$F"
+          sed -i "s|^  tag: .*|  tag: \"${GITHUB_SHA}\"|" "$F"
+          # first 'digest:' line belongs to backend, second to frontend
+          awk -v be="$BE" -v fe="$FE" '/^    digest:/{n++; if(n==1){sub(/digest:.*/,"digest: \"" be "\"")} else {sub(/digest:.*/,"digest: \"" fe "\"")}} {print}' "$F" > "$F.new" && mv "$F.new" "$F"
+          cat "$F"
+      - name: Commit
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git commit -am "deploy: tasky ${GITHUB_SHA::7}" || echo "nothing to commit"
+          git push

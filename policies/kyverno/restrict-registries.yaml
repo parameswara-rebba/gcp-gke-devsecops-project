@@ -1,0 +1,22 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    policies.kyverno.io/title: Only images from our Artifact Registry (plus pinned redis)
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: allowed-registries
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [tasky]
+      validate:
+        message: "Images must come from <region>-docker.pkg.dev (our Artifact Registry) or be docker.io/library/redis."
+        pattern:
+          spec:
+            containers:
+              - image: "*-docker.pkg.dev/* | docker.io/library/redis:*"

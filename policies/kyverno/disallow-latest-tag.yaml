@@ -1,0 +1,24 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-latest-tag
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-tag-not-latest
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+      exclude:
+        any:
+          - resources:
+              # Platform namespaces run third-party charts we don't control
+              namespaces: [kube-system, kube-public, kube-node-lease, local-path-storage, ingress-nginx, argocd, monitoring, kyverno]
+      validate:
+        message: "Images must use a fixed tag, not ':latest'."
+        pattern:
+          spec:
+            containers:
+              - image: "*:* & !*:latest"

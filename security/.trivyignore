@@ -1,0 +1,2 @@
+# Accepted risks go here, one CVE per line, with a reason and an expiry date, e.g.:
+# CVE-2024-12345  # not reachable in our code path, review by 2027-03-01

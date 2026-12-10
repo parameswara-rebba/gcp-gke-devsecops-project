@@ -1,0 +1,28 @@
+# Local Jenkins + SonarQube for practice:  docker compose -f ci/jenkins-sonarqube-compose.yml up -d
+# Jenkins:   http://localhost:8081  (initial password: docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword)
+# SonarQube: http://localhost:9000  (admin / admin, you will be asked to change it)
+services:
+  jenkins:
+    build:
+      context: .
+      dockerfile: jenkins.Dockerfile
+    container_name: jenkins
+    user: root   # so the agent can use the host docker socket (practice only, never in production)
+    ports:
+      - "8081:8080"
+      - "50000:50000"
+    volumes:
+      - jenkins-home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  sonarqube:
+    image: sonarqube:community
+    container_name: sonarqube
+    ports:
+      - "9000:9000"
+    volumes:
+      - sonar-data:/opt/sonarqube/data
+
+volumes:
+  jenkins-home:
+  sonar-data:

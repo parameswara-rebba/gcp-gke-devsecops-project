@@ -1,0 +1,58 @@
+# Kyverno admission controller, installed by ArgoCD from the official Helm chart.
+#   kubectl apply -f argocd/kyverno.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kyverno
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  project: default
+  source:
+    repoURL: https://kyverno.github.io/kyverno/
+    chart: kyverno
+    targetRevision: "3.5.*"
+    helm:
+      releaseName: kyverno
+      values: |
+        admissionController:
+          replicas: 1        # practice cluster: one replica each keeps it small
+        backgroundController:
+          replicas: 1
+        cleanupController:
+          replicas: 1
+        reportsController:
+          replicas: 1
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kyverno
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true   # Kyverno CRDs are too big for client-side apply
+---
+# Our ClusterPolicies from Git (policies/kyverno). Change a policy in Git, ArgoCD applies it.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kyverno-policies
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/<your-github-user>/<your-repo>.git
+    targetRevision: main
+    path: policies/kyverno
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated: { prune: true, selfHeal: true }
+    syncOptions:
+      - SkipDryRunOnMissingResource=true   # CRDs may not exist on the very first sync
+    retry:
+      limit: 5
+      backoff: { duration: 30s }

@@ -1,0 +1,6 @@
+# cp terraform.tfvars.example terraform.tfvars   (terraform.tfvars is git-ignored)
+project_id      = "my-tasky-practice-123"
+github_repo     = "your-github-user/tasky-gcp"
+authorized_cidr = "203.0.113.10/32" # curl -s ifconfig.me
+alert_email     = ""
+# binauthz_enforce = true   # flip after the first signed deploy works

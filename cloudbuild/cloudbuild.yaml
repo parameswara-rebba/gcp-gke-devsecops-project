@@ -1,0 +1,138 @@
+# Google-native CI: the same security gates as GitHub Actions, run by Cloud Build.
+# Any failing step stops the build, so nothing unscanned is pushed or attested.
+#
+# Manual run (from the repo root):
+#   gcloud builds submit --config cloudbuild/cloudbuild.yaml \
+#     --service-account="projects/$PROJECT_ID/serviceAccounts/tasky-ci@$PROJECT_ID.iam.gserviceaccount.com" \
+#     --substitutions=_REGION=us-central1,_TAG=$(git rev-parse --short HEAD) .
+# Trigger: create a GitHub trigger on branch ^main$ with the tasky-ci service account (see README, Stage 6).
+substitutions:
+  _TAG: ${SHORT_SHA}       # filled in by the trigger; pass _TAG=... for manual runs
+  _REGION: us-central1
+  _REPO: tasky
+  _SONAR_ENABLED: "false"   # "true" + Secret Manager secret sonar-token + _SONAR_HOST_URL to turn the gate on
+  _SONAR_HOST_URL: https://sonarcloud.io
+  _ATTESTOR: tasky-ci-attestor
+  _KEYRING: tasky-binauthz
+  _KEY: ci-attestor
+
+options:
+  dynamicSubstitutions: true      # lets _TAG default to the commit SHA
+  logging: CLOUD_LOGGING_ONLY      # required when the build runs as a custom service account
+  machineType: E2_MEDIUM            # default size; covered by the Cloud Build free tier
+
+steps:
+  # ---------- GATE 1: secrets ----------
+  - id: gitleaks
+    name: ghcr.io/gitleaks/gitleaks:v8.28.0
+    args: ["detect", "--source", ".", "--no-git", "--config", ".gitleaks.toml", "--redact", "-v"]
+
+  # ---------- GATE 2 + 3 + tests: SAST, dependency audit, lint, unit tests with coverage ----------
+  - id: python-gates
+    name: python:3.12-slim
+    dir: app/backend
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        pip install -q -r requirements-dev.txt bandit==1.8.6 pip-audit
+        bandit -r . -c bandit.yaml -ll
+        pip-audit -r requirements.txt --strict
+        flake8 .
+        pytest --cov=. --cov-report=xml --cov-fail-under=80
+    waitFor: ["-"]
+
+  # ---------- GATE 4: IaC misconfig + Dockerfile lint ----------
+  - id: trivy-config
+    name: aquasec/trivy:0.65.0
+    args: ["config", "--severity", "CRITICAL", "--exit-code", "1", "--ignorefile", "security/.trivyignore", "."]
+    waitFor: ["-"]
+
+  - id: hadolint
+    name: hadolint/hadolint:v2.13.1-debian
+    entrypoint: bash
+    args: ["-ceu", "for f in app/backend/Dockerfile app/frontend/Dockerfile; do hadolint --failure-threshold error \"$$f\"; done"]
+    waitFor: ["-"]
+
+  # ---------- GATE 4b: Kubernetes policy (OPA) on the rendered Helm chart ----------
+  - id: helm-render
+    name: alpine/helm:3.18.4
+    entrypoint: sh
+    args: ["-c", "helm lint helm/tasky -f helm/tasky/values-gcp.yaml && helm template tasky helm/tasky -n tasky -f helm/tasky/values-gcp.yaml > rendered.yaml"]
+    waitFor: ["-"]
+
+  - id: conftest
+    name: openpolicyagent/conftest:v0.62.0
+    entrypoint: sh
+    args: ["-c", "conftest verify -p policies/opa && conftest test rendered.yaml -p policies/opa"]
+    waitFor: ["helm-render"]
+
+  # ---------- GATE 5: SonarQube / SonarCloud quality gate (optional) ----------
+  - id: sonarqube
+    name: sonarsource/sonar-scanner-cli:11
+    entrypoint: sh
+    args:
+      - -c
+      - |
+        if [ "${_SONAR_ENABLED}" != "true" ]; then echo "Sonar gate disabled"; exit 0; fi
+        # sonar.qualitygate.wait=true makes the scanner exit non-zero when the gate is red
+        sonar-scanner -Dsonar.host.url=${_SONAR_HOST_URL} -Dsonar.token=$$SONAR_TOKEN -Dsonar.qualitygate.wait=true
+    secretEnv: ["SONAR_TOKEN"]
+    waitFor: ["python-gates"]
+
+  # ---------- Build ----------
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        for c in backend frontend; do
+          docker build --build-arg APP_VERSION=${_TAG} \
+            -t ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/$$c:${_TAG} app/$$c
+          docker save ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/$$c:${_TAG} -o /workspace/$$c.tar
+        done
+    waitFor: ["gitleaks", "python-gates", "trivy-config", "hadolint", "conftest", "sonarqube"]
+
+  # ---------- GATE 6: image vulnerability scan ----------
+  - id: trivy-image
+    name: aquasec/trivy:0.65.0
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        for c in backend frontend; do
+          trivy image --input /workspace/$$c.tar --config security/trivy.yaml
+        done
+
+  # ---------- Push + Binary Authorization attestation ----------
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        for c in backend frontend; do docker push ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/$$c:${_TAG}; done
+
+  - id: attest
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        for c in backend frontend; do
+          IMG=${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/$$c
+          DIGEST=$$(gcloud artifacts docker images describe $$IMG:${_TAG} --format='value(image_summary.digest)')
+          gcloud beta container binauthz attestations sign-and-create \
+            --artifact-url="$$IMG@$$DIGEST" \
+            --attestor="projects/${PROJECT_ID}/attestors/${_ATTESTOR}" \
+            --keyversion="projects/${PROJECT_ID}/locations/${_REGION}/keyRings/${_KEYRING}/cryptoKeys/${_KEY}/cryptoKeyVersions/1"
+          echo "$$c attested: $$IMG@$$DIGEST"
+        done
+
+availableSecrets:
+  secretManager:
+    - versionName: projects/${PROJECT_ID}/secrets/sonar-token/versions/latest
+      env: SONAR_TOKEN
+
+timeout: 1800s
