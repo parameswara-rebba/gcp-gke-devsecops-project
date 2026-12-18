@@ -1,0 +1,46 @@
+# One ArgoCD Application per environment, all from the same Helm chart on the same cluster:
+#   tasky-dev  -> namespace tasky-dev   values.yaml + values-gcp.yaml + values-dev.yaml
+#   tasky-qa   -> namespace tasky-qa    values.yaml + values-gcp.yaml + values-qa.yaml
+#   tasky-prod -> namespace tasky-prod  values.yaml + values-gcp.yaml + values-prod.yaml
+# CI writes new digests to values-dev.yaml; the Promote workflow copies them to qa, then prod.
+#   kubectl apply -f argocd/tasky-environments.yaml      (change repoURL first)
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tasky
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - list:
+        elements:
+          - env: dev
+          - env: qa
+          - env: prod
+  template:
+    metadata:
+      name: "tasky-{{.env}}"
+      labels:
+        tasky/environment: "{{.env}}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/<your-github-user>/<your-repo>.git
+        targetRevision: main
+        path: helm/tasky
+        helm:
+          releaseName: tasky   # same Service names (tasky-frontend, ...) in every namespace
+          valueFiles:
+            - values.yaml
+            - values-gcp.yaml
+            - "values-{{.env}}.yaml"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "tasky-{{.env}}"
+      syncPolicy:
+        automated:
+          prune: true      # delete what was removed from Git
+          selfHeal: true   # undo manual kubectl edits
+        syncOptions:
+          - CreateNamespace=true

@@ -33,3 +33,8 @@ def test_metrics(client):
     client.get("/healthz")
     body = client.get("/metrics").data.decode()
     assert "tasky_http_requests_total" in body
+
+
+def test_version(client):
+    body = client.get("/api/version").json
+    assert set(body) == {"version", "environment"}

@@ -1,0 +1,20 @@
+# PROD (namespace tasky-prod): gets the exact images that passed in qa.
+# Changed only by the "Promote" workflow (target: prod), which waits for a reviewer's approval
+# on the GitHub "prod" environment. Do not edit the image lines by hand.
+environment: prod
+image:
+  tag: "bootstrap"
+backend:
+  image:
+    digest: ""
+  autoscaling:
+    minReplicas: 2 # survives losing one Spot node
+    maxReplicas: 4
+frontend:
+  image:
+    digest: ""
+  replicas: 2
+# Keep at least one pod of each up during node drains and upgrades.
+pdb:
+  enabled: true
+  minAvailable: 1

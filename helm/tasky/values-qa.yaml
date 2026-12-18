@@ -1,0 +1,17 @@
+# QA (namespace tasky-qa): gets the exact images that passed in dev.
+# Changed only by the "Promote" workflow (Actions > Promote > target: qa). Do not edit the image lines by hand.
+environment: qa
+image:
+  tag: "bootstrap"
+backend:
+  image:
+    digest: ""
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 3
+frontend:
+  image:
+    digest: ""
+  replicas: 1
+pdb:
+  enabled: false

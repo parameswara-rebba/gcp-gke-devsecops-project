@@ -8,13 +8,20 @@ name: CI (GCP)
 #   iac-policy ───┘                                                                   (Binary Authorization
 #                                                                                       checks the attestation)
 #
+# Environments: this pipeline deploys to DEV only (helm/tasky/values-dev.yaml -> namespace tasky-dev).
+# QA and PROD get the same, already-attested digests through .github/workflows/promote.yml.
+#
 # Repo variables (Settings > Secrets and variables > Actions > Variables), all from `terraform output`:
 #   GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_CI_SA, BINAUTHZ_ATTESTOR, BINAUTHZ_KEY_VERSION
 # No JSON keys: authentication uses Workload Identity Federation (OIDC).
 on:
   push:
     branches: [main]
-    paths-ignore: ["helm/tasky/values-gcp.yaml"]   # the gitops-bump commit must not retrigger CI
+    paths-ignore:   # deploy/promote commits only change these files and must not retrigger CI
+      - helm/tasky/values-gcp.yaml
+      - helm/tasky/values-dev.yaml
+      - helm/tasky/values-qa.yaml
+      - helm/tasky/values-prod.yaml
   pull_request:
 
 permissions:
@@ -92,10 +99,14 @@ jobs:
           exit-code: "1"
           trivyignores: security/.trivyignore
       - uses: azure/setup-helm@v4
-      - name: Render Helm chart exactly as ArgoCD will on GKE
+      - name: Render Helm chart exactly as ArgoCD will on GKE (dev, qa, prod)
         run: |
-          helm lint helm/tasky -f helm/tasky/values-gcp.yaml
-          helm template tasky helm/tasky -n tasky -f helm/tasky/values-gcp.yaml > rendered.yaml
+          : > rendered.yaml
+          for env in dev qa prod; do
+            helm lint helm/tasky -f helm/tasky/values-gcp.yaml -f "helm/tasky/values-$env.yaml"
+            helm template tasky helm/tasky -n "tasky-$env" \
+              -f helm/tasky/values-gcp.yaml -f "helm/tasky/values-$env.yaml" >> rendered.yaml
+          done
       - name: Conftest (OPA)
         run: |
           docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest:v0.62.0 verify -p policies/opa
@@ -219,11 +230,13 @@ jobs:
             --attestor="${{ vars.BINAUTHZ_ATTESTOR }}" \
             --keyversion="${{ vars.BINAUTHZ_KEY_VERSION }}"
 
-  # ---------------- GitOps: hand over to ArgoCD ----------------
+  # ---------------- GitOps: deploy to DEV through ArgoCD ----------------
   gitops-bump:
     needs: build-scan-push-attest
     if: github.event_name == 'push' && !failure() && !cancelled()
     runs-on: ubuntu-latest
+    environment: dev          # shows up under the repo's Environments / Deployments
+    concurrency: gitops       # one writer to the values files at a time (shared with promote.yml)
     permissions:
       contents: write
       id-token: write
@@ -234,20 +247,22 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_CI_SA }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Pin tag + digests in values-gcp.yaml
+      - name: Pin tag + digests in values-dev.yaml
         run: |
           set -euo pipefail
-          F=helm/tasky/values-gcp.yaml
           BE=$(gcloud artifacts docker images describe "$REGISTRY/backend:$GITHUB_SHA" --format='value(image_summary.digest)')
           FE=$(gcloud artifacts docker images describe "$REGISTRY/frontend:$GITHUB_SHA" --format='value(image_summary.digest)')
-          sed -i "s|REGION-docker.pkg.dev/PROJECT_ID|${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}|g" "$F"
-          sed -i "s|^  tag: .*|  tag: \"${GITHUB_SHA}\"|" "$F"
-          # first 'digest:' line belongs to backend, second to frontend
-          awk -v be="$BE" -v fe="$FE" '/^    digest:/{n++; if(n==1){sub(/digest:.*/,"digest: \"" be "\"")} else {sub(/digest:.*/,"digest: \"" fe "\"")}} {print}' "$F" > "$F.new" && mv "$F.new" "$F"
-          cat "$F"
+          # real registry path once, shared by all environments
+          sed -i "s|REGION-docker.pkg.dev/PROJECT_ID|${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}|g" helm/tasky/values-gcp.yaml
+          TAG="$GITHUB_SHA" BE="$BE" FE="$FE" yq -i '
+            .image.tag = strenv(TAG) |
+            .backend.image.digest = strenv(BE) |
+            .frontend.image.digest = strenv(FE)' helm/tasky/values-dev.yaml
+          git diff
       - name: Commit
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git commit -am "deploy: tasky ${GITHUB_SHA::7}" || echo "nothing to commit"
+          git commit -am "deploy(dev): tasky ${GITHUB_SHA::7}" || { echo "nothing to commit"; exit 0; }
+          git pull --rebase origin main
           git push

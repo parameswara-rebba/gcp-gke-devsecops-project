@@ -13,7 +13,7 @@ spec:
         any:
           - resources:
               kinds: [Pod]
-              namespaces: [tasky]
+              namespaces: [tasky-dev, tasky-qa, tasky-prod]
       validate:
         message: "Images must come from <region>-docker.pkg.dev (our Artifact Registry) or be docker.io/library/redis."
         pattern:

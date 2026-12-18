@@ -8,6 +8,7 @@ from flask import Flask, jsonify, request, Response
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 
 APP_VERSION = os.getenv("APP_VERSION", "dev")
+APP_ENV = os.getenv("APP_ENV", "local")
 
 REQUESTS = Counter("tasky_http_requests_total", "HTTP requests", ["method", "endpoint", "status"])
 LATENCY = Histogram("tasky_http_request_seconds", "Request latency", ["endpoint"])
@@ -91,7 +92,7 @@ def create_app(store=None):
 
     @app.get("/api/version")
     def version():
-        return jsonify(version=APP_VERSION)
+        return jsonify(version=APP_VERSION, environment=APP_ENV)
 
     @app.get("/api/tasks")
     def list_tasks():

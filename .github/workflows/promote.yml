@@ -1,0 +1,74 @@
+name: Promote
+
+# Moves the EXACT images (same tag, same sha256 digests) one step up:  dev -> qa -> prod.
+# Nothing is rebuilt, so what you tested is what ships, and the Binary Authorization
+# attestation CI made for those digests is still valid.
+#
+# Run it: Actions > Promote > Run workflow > target = qa (or prod).
+# Approval gate: Settings > Environments > "prod" > Required reviewers = you.
+# The job then pauses until a reviewer clicks "Approve and deploy".
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Environment to promote into (qa takes dev's images, prod takes qa's)
+        type: choice
+        options: [qa, prod]
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target }}
+    concurrency: gitops       # never race the dev deploy commit
+    env:
+      TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Copy tag + digests from the previous environment
+        id: copy
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            qa)   SOURCE=dev ;;
+            prod) SOURCE=qa ;;
+            *)    echo "unknown target $TARGET"; exit 1 ;;
+          esac
+          SRC="helm/tasky/values-$SOURCE.yaml"
+          DST="helm/tasky/values-$TARGET.yaml"
+          TAG=$(yq '.image.tag' "$SRC")
+          BE=$(yq '.backend.image.digest' "$SRC")
+          FE=$(yq '.frontend.image.digest' "$SRC")
+          if [ "$TAG" = "bootstrap" ] || [[ "$BE" != sha256:* ]] || [[ "$FE" != sha256:* ]]; then
+            echo "::error::$SOURCE has no CI-built, digest-pinned images yet. Deploy to $SOURCE first."
+            exit 1
+          fi
+          TAG="$TAG" BE="$BE" FE="$FE" yq -i '
+            .image.tag = strenv(TAG) |
+            .backend.image.digest = strenv(BE) |
+            .frontend.image.digest = strenv(FE)' "$DST"
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Promote $SOURCE -> $TARGET"
+            echo "- tag: \`$TAG\`"
+            echo "- backend: \`$BE\`"
+            echo "- frontend: \`$FE\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          git diff
+      - name: Commit (ArgoCD syncs tasky-${{ inputs.target }})
+        env:
+          SOURCE: ${{ steps.copy.outputs.source }}
+          TAG: ${{ steps.copy.outputs.tag }}
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git commit -am "deploy($TARGET): promote tasky ${TAG::7} from $SOURCE" || { echo "$TARGET already runs ${TAG::7}"; exit 0; }
+          git pull --rebase origin main
+          git push

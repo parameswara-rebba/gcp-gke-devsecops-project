@@ -1,4 +1,7 @@
-# Defaults work on a local kind/minikube cluster. GKE overrides live in values-gcp.yaml.
+# Defaults work on a local kind/minikube cluster. GKE overrides live in values-gcp.yaml,
+# and per-environment settings in values-dev.yaml / values-qa.yaml / values-prod.yaml.
+environment: local
+
 image:
   tag: "local"
   pullPolicy: IfNotPresent
@@ -48,3 +51,8 @@ podMonitoring:
 
 networkPolicy:
   enabled: false
+
+# PodDisruptionBudgets for backend and frontend (turned on in prod)
+pdb:
+  enabled: false
+  minAvailable: 1

@@ -38,7 +38,7 @@
     await api('/tasks', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title: t.value})});
     t.value = ''; load();
   };
-  api('/version').then(r => r.json()).then(v => document.getElementById('ver').textContent = v.version);
+  api('/version').then(r => r.json()).then(v => document.getElementById('ver').textContent = v.version + ' (' + v.environment + ')');
   load();
 </script>
 </body>

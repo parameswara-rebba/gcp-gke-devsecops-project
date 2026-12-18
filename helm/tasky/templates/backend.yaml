@@ -35,6 +35,8 @@ spec:
               value: {{ include "tasky.name" (dict "root" . "component" "redis") }}
             - name: APP_VERSION
               value: {{ .Values.image.tag | quote }}
+            - name: APP_ENV
+              value: {{ .Values.environment | default "local" | quote }}
           ports:
             - name: http
               containerPort: 5000

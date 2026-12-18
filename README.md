@@ -16,9 +16,11 @@ says what to run and **what to verify** before you move on.
                ▼
    Artifact Registry ──> Binary Authorization attestation (KMS-signed, "this digest passed CI")
                ▼
-   CI commits new image digests to helm/tasky/values-gcp.yaml
+   CI commits new image digests to helm/tasky/values-dev.yaml ──> DEV  (namespace tasky-dev)
+               ▼  "Promote" workflow copies the same digests          ──> QA   (namespace tasky-qa)
+               ▼  "Promote" workflow + your approval                  ──> PROD (namespace tasky-prod)
                ▼
-   ArgoCD (in GKE) syncs the Helm chart ──> admission checks:
+   ArgoCD (in GKE) syncs one Helm release per environment ──> admission checks:
                │  Kyverno (non-root, limits, no :latest, only our registry)
                │  Binary Authorization (no attestation = pod refused)
                ▼
@@ -34,11 +36,12 @@ says what to run and **what to verify** before you move on.
 | `app/backend`, `app/frontend` | The app, Dockerfiles (multi-stage, non-root), unit tests |
 | `docker-compose.yml`, `monitoring/prometheus`, `monitoring/grafana` | Run everything locally, with Prometheus + Grafana |
 | `terraform/` | VPC, Cloud NAT, private GKE, Artifact Registry, Workload Identity Federation for GitHub, KMS + Binary Authorization, Cloud Monitoring alerts + dashboard |
-| `.github/workflows/ci.yml` | Main pipeline with all gates, push, attestation, GitOps bump |
+| `.github/workflows/ci.yml` | Main pipeline with all gates, push, attestation, GitOps deploy to **dev** |
+| `.github/workflows/promote.yml` | Promotes the exact same images dev → qa → prod (prod waits for approval) |
 | `.github/workflows/terraform.yml` | fmt, validate, tflint, Trivy on Terraform PRs |
 | `cloudbuild/cloudbuild.yaml` | The same gates in Google Cloud Build |
-| `helm/tasky` | Helm chart. `values-gcp.yaml` = GKE settings (digests, PodMonitoring, NetworkPolicy) |
-| `argocd/` | ArgoCD install values, the app, Kyverno and its policies as ArgoCD apps |
+| `helm/tasky` | Helm chart. `values-gcp.yaml` = GKE settings shared by all environments (registry, PodMonitoring, NetworkPolicy); `values-dev.yaml`, `values-qa.yaml`, `values-prod.yaml` = each environment's image digests and size |
+| `argocd/` | ArgoCD install values, an ApplicationSet that creates `tasky-dev`, `tasky-qa`, `tasky-prod`, Kyverno and its policies as ArgoCD apps |
 | `policies/opa`, `policies/kyverno` | Policy-as-code checked in CI and enforced in the cluster |
 | `security/` | Shared Trivy settings and the accepted-risk file |
 | `scripts/bootstrap.sh`, `scripts/cost-down.sh` | One-time setup, and end-of-day cost saver |
@@ -55,7 +58,8 @@ Rough numbers for `us-central1`; check the [pricing calculator](https://cloud.go
 | GKE cluster fee ($0.10/h) | Covered by the GKE free tier credit for **one zonal or Autopilot cluster** per billing account | Zonal cluster (`us-central1-a`) |
 | Nodes | 2 × e2-standard-2 **Spot** ≈ $1/day | Spot VMs, autoscaler capped at `max_nodes = 3`, 30 GB standard disks |
 | Cloud NAT | A few cents/day | Only error logs |
-| Load balancer | ≈ $18/month if left on | Off by default, use `kubectl port-forward` |
+| Load balancer | ≈ $18/month each if left on | Off by default, use `kubectl port-forward` |
+| Three environments | No extra cluster fee | dev, qa and prod are namespaces on the **same** cluster; dev and qa run 1 pod each |
 | Artifact Registry | 0.5 GB free | Cleanup policy keeps the 10 newest images |
 | Cloud Build | 2,500 free build-minutes/month (e2-standard-2) | Default machine type |
 | Managed Prometheus | Pay per sample, well under $1/month here | 30 s scrape interval |
@@ -120,7 +124,9 @@ bandit -r app/backend -c app/backend/bandit.yaml -ll   # Gate 2
 pip-audit -r app/backend/requirements.txt      # Gate 3
 trivy fs --config security/trivy.yaml .        # Gate 3
 trivy config --severity CRITICAL .             # Gate 4
-helm template tasky helm/tasky -n tasky -f helm/tasky/values-gcp.yaml > rendered.yaml
+for env in dev qa prod; do
+  helm template tasky helm/tasky -n tasky-$env -f helm/tasky/values-gcp.yaml -f helm/tasky/values-$env.yaml
+done > rendered.yaml
 conftest verify -p policies/opa && conftest test rendered.yaml -p policies/opa   # Gate 4
 kyverno apply policies/kyverno/ --resource rendered.yaml                         # Gate 4
 docker build -t tasky-backend:local app/backend && trivy image --config security/trivy.yaml tasky-backend:local  # Gate 6
@@ -207,7 +213,8 @@ In GitHub > Settings > Secrets and variables > Actions > **Variables**, add:
 Push any commit to `main` (or re-run the workflow).
 
 **Verify**
-- All jobs green; `gitops-bump` made a commit "deploy: tasky abc1234" that changed `helm/tasky/values-gcp.yaml` (real registry path, tag, two `sha256:` digests).
+- All jobs green; `gitops-bump` made a commit "deploy(dev): tasky abc1234" that changed `helm/tasky/values-dev.yaml` (tag, two `sha256:` digests) and, the first time, the registry path in `values-gcp.yaml`.
+- Settings > Environments now lists `dev` (GitHub creates it on first use).
 - `gcloud artifacts docker images list us-central1-docker.pkg.dev/<PROJECT_ID>/tasky` lists backend and frontend.
 - Attestation exists:
   ```bash
@@ -243,21 +250,64 @@ kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.pas
 kubectl -n argocd port-forward svc/argocd-server 8443:443     # https://localhost:8443, user admin
 ```
 
-Edit `repoURL` in `argocd/kyverno.yaml` and `argocd/tasky-app.yaml` to your repo (public repo is simplest), commit, then:
+Edit `repoURL` in `argocd/kyverno.yaml` and `argocd/tasky-environments.yaml` to your repo (public repo is simplest), commit, then:
 
 ```bash
-kubectl apply -f argocd/kyverno.yaml       # Kyverno + our policies
-kubectl apply -f argocd/tasky-app.yaml     # the app
-kubectl -n tasky port-forward svc/tasky-frontend 8080:80   # http://localhost:8080
+kubectl apply -f argocd/kyverno.yaml                # Kyverno + our policies
+kubectl apply -f argocd/tasky-environments.yaml     # ApplicationSet: tasky-dev, tasky-qa, tasky-prod
+kubectl -n tasky-dev port-forward svc/tasky-frontend 8080:80   # http://localhost:8080
 ```
 
+The ApplicationSet makes one ArgoCD Application per environment from the same chart:
+
+| Environment | ArgoCD app | Namespace | Values files | Size | Gets new images |
+|---|---|---|---|---|---|
+| dev | `tasky-dev` | `tasky-dev` | values + gcp + `values-dev.yaml` | 1 pod each, smaller requests | Automatically, every green build on `main` |
+| qa | `tasky-qa` | `tasky-qa` | values + gcp + `values-qa.yaml` | 1 pod each | Promote workflow, target `qa` |
+| prod | `tasky-prod` | `tasky-prod` | values + gcp + `values-prod.yaml` | 2+ pods, PodDisruptionBudget | Promote workflow, target `prod`, after approval |
+
+qa and prod start with `tag: bootstrap` and no digest, so their pods sit in `ImagePullBackOff` until you promote (Stage 7b).
+That is expected.
+
 **Verify**
-- ArgoCD UI: `kyverno`, `kyverno-policies`, `tasky` are Synced / Healthy.
+- ArgoCD UI: `kyverno`, `kyverno-policies`, `tasky-dev` are Synced / Healthy; `tasky-qa`, `tasky-prod` are Synced.
+- `kubectl get ns | grep tasky-` lists `tasky-dev`, `tasky-qa`, `tasky-prod`.
+- `curl -s localhost:8080/api/version` returns `{"environment":"dev", ...}`; the page footer shows `(dev)`.
 - `kubectl get clusterpolicy` lists 4 policies, READY true.
 - Kyverno blocks a bad pod:
-  `kubectl -n tasky run bad --image=nginx:latest` → denied by `disallow-latest-tag` and `restrict-image-registries`.
-- Self-heal: `kubectl -n tasky scale deploy tasky-frontend --replicas=3`; ArgoCD puts it back to 1 within a few minutes.
+  `kubectl -n tasky-dev run bad --image=nginx:latest` → denied by `disallow-latest-tag` and `restrict-image-registries`.
+- Self-heal: `kubectl -n tasky-dev scale deploy tasky-frontend --replicas=3`; ArgoCD puts it back to 1 within a few minutes.
 - GitOps rollback: `git revert <deploy commit> && git push`; ArgoCD rolls back to the previous digest.
+
+---
+
+## Stage 7b (intermediate): Promote dev → QA → prod
+
+**Build once, deploy many.** CI builds and attests each image one time. Promotion only copies the image
+tag and `sha256:` digests from one environment's values file to the next and commits; ArgoCD does the rest.
+Because the digest never changes, the image you tested in QA is byte-for-byte the one in prod, and its
+Binary Authorization attestation is still valid.
+
+One-time setup in GitHub > Settings > **Environments**:
+1. Create `qa` (no rules needed) and `prod`.
+2. On `prod`: tick **Required reviewers** and add yourself. Optionally restrict deployment branches to `main`.
+
+Promote:
+1. Actions > **Promote** > Run workflow > target `qa`. The job copies dev's images into `values-qa.yaml`.
+2. Test QA: `kubectl -n tasky-qa port-forward svc/tasky-frontend 8081:80` and open http://localhost:8081.
+3. Actions > **Promote** > Run workflow > target `prod`. The run pauses with "Waiting for review";
+   click **Review deployments** > `prod` > **Approve and deploy**.
+
+**Verify**
+- Git log shows `deploy(qa): promote tasky abc1234 from dev`, then `deploy(prod): promote tasky abc1234 from qa`.
+- Same digest in all three:
+  ```bash
+  for e in dev qa prod; do kubectl -n tasky-$e get deploy tasky-backend -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'; done
+  ```
+- `kubectl -n tasky-prod get pdb,hpa` shows PodDisruptionBudgets and an HPA with min 2.
+- The repo's **Deployments** page shows which commit is live in dev, qa and prod.
+- Try promoting to prod before qa has an image: the job fails with "qa has no CI-built, digest-pinned images yet".
+- Roll back prod only: `git revert <the deploy(prod) commit> && git push`.
 
 ---
 
@@ -298,35 +348,38 @@ Break-glass (emergency only, it is logged): add the annotation `alpha.image-poli
 `values-gcp.yaml` turns on a `PodMonitoring` resource, so Google Cloud Managed Service for Prometheus scrapes `/metrics`.
 
 ```bash
-kubectl -n tasky get podmonitoring
-kubectl -n tasky port-forward svc/tasky-frontend 8080:80 &
+kubectl -n tasky-prod get podmonitoring
+kubectl -n tasky-prod port-forward svc/tasky-frontend 8080:80 &
 for i in $(seq 1 500); do curl -s localhost:8080/api/tasks >/dev/null; done
 for i in $(seq 1 50); do curl -s -XPOST localhost:8080/api/tasks -H 'Content-Type: application/json' -d '{"title":"load"}' >/dev/null; done
 ```
 
 **Verify**
-- Console > Monitoring > Metrics explorer > PromQL: `sum by (status) (rate(tasky_http_requests_total[5m]))` has data.
-- Dashboards > "Tasky (Managed Prometheus)" shows traffic, latency, error ratio, tasks created.
+- Console > Monitoring > Metrics explorer > PromQL: `sum by (namespace, status) (rate(tasky_http_requests_total[5m]))` has data.
+- Dashboards > "Tasky (Managed Prometheus)" shows traffic, latency, error ratio, tasks created, one line per environment (namespace).
+- The two alert policies only watch `namespace="tasky-prod"`, so load tests in dev or qa never page you.
 - Fire the 5xx alert (break Redis, then call the backend pod directly):
   ```bash
-  kubectl -n argocd patch app tasky --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}'  # pause self-heal
-  kubectl -n tasky scale deploy tasky-redis --replicas=0
-  kubectl -n tasky port-forward deploy/tasky-backend 5000:5000 &
+  # pause self-heal (the ApplicationSet owns the apps, so patch its template)
+  kubectl -n argocd patch appset tasky --type merge -p '{"spec":{"template":{"spec":{"syncPolicy":{"automated":null}}}}}'
+  kubectl -n tasky-prod scale deploy tasky-redis --replicas=0
+  kubectl -n tasky-prod port-forward deploy/tasky-backend 5000:5000 &
   for i in $(seq 1 300); do curl -s localhost:5000/api/tasks >/dev/null; sleep 1; done
   ```
-  After ~5 minutes Monitoring > Alerting shows "Tasky: 5xx error rate above 5%" firing (set `alert_email` in tfvars to get mail).
-  Recover with `kubectl apply -f argocd/tasky-app.yaml`: auto-sync comes back and ArgoCD restores Redis.
-- Logs: Logging > Logs Explorer, `resource.type="k8s_container" resource.labels.namespace_name="tasky"`.
+  After ~5 minutes Monitoring > Alerting shows "Tasky prod: 5xx error rate above 5%" firing (set `alert_email` in tfvars to get mail).
+  Recover with `kubectl apply -f argocd/tasky-environments.yaml`: the ApplicationSet restores auto-sync and ArgoCD restores Redis.
+- Logs: Logging > Logs Explorer, `resource.type="k8s_container" resource.labels.namespace_name="tasky-prod"` (or `tasky-dev`, `tasky-qa`).
 
 ---
 
 ## Stage 10 (advanced): Extra exercises
 
-- **Public HTTPS**: set `ingress.enabled: true` in `values-gcp.yaml` to get a Google Cloud load balancer (about $18/month, remember to turn it off). Add a ManagedCertificate for HTTPS.
-- **NetworkPolicy**: `kubectl -n tasky exec deploy/tasky-frontend -- wget -T 3 -qO- http://tasky-redis:6379` times out, because only the backend may reach Redis, while the backend's `/readyz` (which pings Redis) stays green.
+- **Public HTTPS**: set `ingress.enabled: true` in one environment's file (e.g. `values-prod.yaml`) to get a Google Cloud load balancer (about $18/month, remember to turn it off). Add a ManagedCertificate for HTTPS.
+- **NetworkPolicy**: `kubectl -n tasky-dev exec deploy/tasky-frontend -- wget -T 3 -qO- http://tasky-redis:6379` times out, because only the backend may reach Redis, while the backend's `/readyz` (which pings Redis) stays green.
 - **SonarCloud** (free for public repos): create a project, set repo variable `SONAR_ENABLED=true`, secrets `SONAR_TOKEN` and `SONAR_HOST_URL=https://sonarcloud.io`, add `sonar.organization=<org>` to `sonar-project.properties`. Or run SonarQube locally: `docker compose -f ci/jenkins-sonarqube-compose.yml up -d sonarqube`.
 - **Google on-demand scanning** instead of Trivy in Cloud Build: `gcloud artifacts docker images scan <image> --remote` (small per-scan fee).
 - **Canary releases** with Argo Rollouts; **Workload Identity for pods** (give the backend a Kubernetes service account bound to a Google service account).
+- **Separate clusters or projects per environment**: for real isolation, give prod its own GKE cluster (or its own Google Cloud project) and point the `tasky-prod` ArgoCD app's `destination.server` at it. Costs a second cluster fee, so it is left as an exercise.
 - **Terraform drift**: change the node count in the console, then `terraform plan` shows it.
 
 ---
@@ -334,7 +387,7 @@ for i in $(seq 1 50); do curl -s -XPOST localhost:8080/api/tasks -H 'Content-Typ
 ## Teardown
 
 ```bash
-./scripts/cost-down.sh                     # daily: cluster, nodes, NAT (ArgoCD state goes too; redo Stage 7 next time)
+./scripts/cost-down.sh                     # daily: cluster, nodes, NAT, all three environments (redo Stage 7 next time; Git keeps each env's version)
 cd terraform && terraform destroy          # everything Terraform made
 gcloud projects delete <PROJECT_ID>        # cleanest: removes every leftover and stops all billing
 ```
@@ -350,7 +403,9 @@ soft-deleted for 30 days, so `terraform apply` can fail with "already exists". E
 | Symptom | Fix |
 |---|---|
 | `kubectl` times out | Your IP changed; update `authorized_cidr` and `terraform apply` |
-| Pods `ImagePullBackOff` right after installing ArgoCD | CI has not pushed an image yet (values-gcp.yaml still says `bootstrap`); finish Stage 5 |
+| Pods `ImagePullBackOff` right after installing ArgoCD | That environment has no image yet (its values file still says `bootstrap`): dev needs Stage 5, qa and prod need Stage 7b |
+| Promote job "Waiting for review" forever | Approve it: open the run > **Review deployments**. Required reviewers are set on the `prod` environment |
+| Promote or deploy commit rejected on push | Branch protection blocks `github-actions` from pushing to `main`; allow it as a bypass actor, or switch the commit step to open a PR |
 | GitHub auth step: `Permission 'iam.serviceAccounts.getAccessToken' denied` | `github_repo` in tfvars must match `owner/repo` exactly (case-sensitive) |
 | Pod refused by Binary Authorization | `kubectl get events -n <ns>`; check the image is a digest that CI attested, or allow-list a third-party image |
 | `Error 403: ... API has not been used` | Wait 1-2 minutes after `terraform apply` enables APIs, then retry |

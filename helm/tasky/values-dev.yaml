@@ -1,0 +1,31 @@
+# DEV (namespace tasky-dev): every green build on main lands here automatically.
+# CI (gitops-bump job) rewrites image.tag and the two digests below. Do not edit them by hand.
+environment: dev
+image:
+  tag: "bootstrap"
+backend:
+  image:
+    digest: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 250m
+      memory: 192Mi
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 2
+frontend:
+  image:
+    digest: ""
+  replicas: 1
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+pdb:
+  enabled: false

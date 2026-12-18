@@ -3,6 +3,7 @@ app.kubernetes.io/part-of: tasky
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+tasky/environment: {{ .Values.environment | default "local" }}
 {{- end -}}
 
 {{- define "tasky.name" -}}
