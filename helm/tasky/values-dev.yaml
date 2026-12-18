@@ -1,4 +1,4 @@
-# DEV (namespace tasky-dev): every green build on main lands here automatically.
+# DEV (branch dev, namespace tasky-dev): every green build on the dev branch lands here automatically.
 # CI (gitops-bump job) rewrites image.tag and the two digests below. Do not edit them by hand.
 environment: dev
 image:

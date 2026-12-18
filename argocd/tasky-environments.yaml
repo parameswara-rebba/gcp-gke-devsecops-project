@@ -1,8 +1,8 @@
-# One ArgoCD Application per environment, all from the same Helm chart on the same cluster:
-#   tasky-dev  -> namespace tasky-dev   values.yaml + values-gcp.yaml + values-dev.yaml
-#   tasky-qa   -> namespace tasky-qa    values.yaml + values-gcp.yaml + values-qa.yaml
-#   tasky-prod -> namespace tasky-prod  values.yaml + values-gcp.yaml + values-prod.yaml
-# CI writes new digests to values-dev.yaml; the Promote workflow copies them to qa, then prod.
+# One ArgoCD Application per environment. Each one follows its own Git branch:
+#   tasky-dev  <- branch dev   -> namespace tasky-dev   values.yaml + values-gcp.yaml + values-dev.yaml
+#   tasky-qa   <- branch qa    -> namespace tasky-qa    values.yaml + values-gcp.yaml + values-qa.yaml
+#   tasky-prod <- branch prod  -> namespace tasky-prod  values.yaml + values-gcp.yaml + values-prod.yaml
+# CI writes new digests to values-dev.yaml on dev; merging dev->qa and qa->prod promotes them.
 #   kubectl apply -f argocd/tasky-environments.yaml      (change repoURL first)
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
@@ -27,7 +27,7 @@ spec:
       project: default
       source:
         repoURL: https://github.com/<your-github-user>/<your-repo>.git
-        targetRevision: main
+        targetRevision: "{{.env}}"   # the branch named after the environment
         path: helm/tasky
         helm:
           releaseName: tasky   # same Service names (tasky-frontend, ...) in every namespace

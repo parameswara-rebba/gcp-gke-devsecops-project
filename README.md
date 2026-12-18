@@ -16,9 +16,9 @@ says what to run and **what to verify** before you move on.
                ▼
    Artifact Registry ──> Binary Authorization attestation (KMS-signed, "this digest passed CI")
                ▼
-   CI commits new image digests to helm/tasky/values-dev.yaml ──> DEV  (namespace tasky-dev)
-               ▼  "Promote" workflow copies the same digests          ──> QA   (namespace tasky-qa)
-               ▼  "Promote" workflow + your approval                  ──> PROD (namespace tasky-prod)
+   branch dev : CI commits new digests to values-dev.yaml       ──> DEV  (namespace tasky-dev)
+               ▼  PR dev -> qa, merge: same digests copied        ──> QA   (namespace tasky-qa)
+               ▼  PR qa -> prod, merge + your approval            ──> PROD (namespace tasky-prod)
                ▼
    ArgoCD (in GKE) syncs one Helm release per environment ──> admission checks:
                │  Kyverno (non-root, limits, no :latest, only our registry)
@@ -36,8 +36,8 @@ says what to run and **what to verify** before you move on.
 | `app/backend`, `app/frontend` | The app, Dockerfiles (multi-stage, non-root), unit tests |
 | `docker-compose.yml`, `monitoring/prometheus`, `monitoring/grafana` | Run everything locally, with Prometheus + Grafana |
 | `terraform/` | VPC, Cloud NAT, private GKE, Artifact Registry, Workload Identity Federation for GitHub, KMS + Binary Authorization, Cloud Monitoring alerts + dashboard |
-| `.github/workflows/ci.yml` | Main pipeline with all gates, push, attestation, GitOps deploy to **dev** |
-| `.github/workflows/promote.yml` | Promotes the exact same images dev → qa → prod (prod waits for approval) |
+| `.github/workflows/ci.yml` | Main pipeline with all gates on every PR; on the `dev` branch also push, attestation, GitOps deploy to **dev** |
+| `.github/workflows/promote.yml` | Runs when you merge into `qa` or `prod`: promotes the exact same images (prod waits for approval) |
 | `.github/workflows/terraform.yml` | fmt, validate, tflint, Trivy on Terraform PRs |
 | `cloudbuild/cloudbuild.yaml` | The same gates in Google Cloud Build |
 | `helm/tasky` | Helm chart. `values-gcp.yaml` = GKE settings shared by all environments (registry, PodMonitoring, NetworkPolicy); `values-dev.yaml`, `values-qa.yaml`, `values-prod.yaml` = each environment's image digests and size |
@@ -152,13 +152,28 @@ docker build -t tasky-backend:local app/backend && trivy image --config security
 git init && git add . && git commit -m "tasky gcp practice"
 git branch -M main
 git remote add origin https://github.com/<you>/<repo>.git && git push -u origin main
+# one long-lived branch per environment
+for b in dev qa prod; do git push origin main:$b; done
 ```
 
-Pull requests run all gates without touching Google Cloud (push, attest and deploy only run on `main`).
-Until Stage 5 is done, the push to `main` will fail at the "Authenticate to Google Cloud" step. That is expected.
+**Branching model (one branch per environment):**
 
-**Verify:** open a PR with one of the break-the-gate changes. The PR check is red and names the gate.
-Turn on branch protection (Settings > Branches > require status checks) so red PRs cannot merge.
+```
+feature/x ──PR──> dev ──PR──> qa ──PR──> prod
+                   │           │           │
+              tasky-dev    tasky-qa    tasky-prod     (ArgoCD app = namespace, follows that branch)
+```
+
+- Do your work on a feature branch and open a PR into `dev`. Never commit straight to `qa` or `prod`.
+- Make `dev` the default branch (Settings > General > Default branch) so new PRs target it.
+- `main` is not used for deploys. Keep it as a copy of `prod`, or delete it once `dev` is the default.
+
+Pull requests run all gates without touching Google Cloud (push, attest and deploy only run on `dev`).
+Until Stage 5 is done, the push to `dev` will fail at the "Authenticate to Google Cloud" step. That is expected.
+
+**Verify:** open a PR into `dev` with one of the break-the-gate changes. The PR check is red and names the gate.
+Turn on branch protection for `dev`, `qa` and `prod` (Settings > Branches > require a pull request and status checks)
+so red PRs cannot merge. Let `github-actions` bypass it, because the deploy commits are pushed by the workflow.
 
 ---
 
@@ -210,7 +225,7 @@ In GitHub > Settings > Secrets and variables > Actions > **Variables**, add:
 | `BINAUTHZ_ATTESTOR` | output `attestor` |
 | `BINAUTHZ_KEY_VERSION` | output `attestor_key_version` |
 
-Push any commit to `main` (or re-run the workflow).
+Merge any PR into `dev` (or re-run the workflow on `dev`).
 
 **Verify**
 - All jobs green; `gitops-bump` made a commit "deploy(dev): tasky abc1234" that changed `helm/tasky/values-dev.yaml` (tag, two `sha256:` digests) and, the first time, the registry path in `values-gcp.yaml`.
@@ -226,7 +241,7 @@ Push any commit to `main` (or re-run the workflow).
 ## Stage 6 (intermediate, optional): The same pipeline in Cloud Build
 
 1. Console > Cloud Build > Repositories > connect your GitHub repo (one-time OAuth).
-2. Create a trigger: event "Push to a branch", branch `^main$`, config file `cloudbuild/cloudbuild.yaml`,
+2. Create a trigger: event "Push to a branch", branch `^dev$`, config file `cloudbuild/cloudbuild.yaml`,
    service account `tasky-ci@<PROJECT_ID>.iam.gserviceaccount.com`.
 3. Or run it by hand from the repo root:
    ```bash
@@ -258,13 +273,14 @@ kubectl apply -f argocd/tasky-environments.yaml     # ApplicationSet: tasky-dev,
 kubectl -n tasky-dev port-forward svc/tasky-frontend 8080:80   # http://localhost:8080
 ```
 
-The ApplicationSet makes one ArgoCD Application per environment from the same chart:
+The ApplicationSet makes one ArgoCD Application per environment from the same chart, each following its own branch.
+The Kyverno policies follow the `prod` branch, since they apply to the whole cluster.
 
-| Environment | ArgoCD app | Namespace | Values files | Size | Gets new images |
+| Environment | Git branch | ArgoCD app / namespace | Values files | Size | Gets new images |
 |---|---|---|---|---|---|
-| dev | `tasky-dev` | `tasky-dev` | values + gcp + `values-dev.yaml` | 1 pod each, smaller requests | Automatically, every green build on `main` |
-| qa | `tasky-qa` | `tasky-qa` | values + gcp + `values-qa.yaml` | 1 pod each | Promote workflow, target `qa` |
-| prod | `tasky-prod` | `tasky-prod` | values + gcp + `values-prod.yaml` | 2+ pods, PodDisruptionBudget | Promote workflow, target `prod`, after approval |
+| dev | `dev` | `tasky-dev` | values + gcp + `values-dev.yaml` | 1 pod each, smaller requests | Every green build on `dev` |
+| qa | `qa` | `tasky-qa` | values + gcp + `values-qa.yaml` | 1 pod each | Merge `dev` into `qa` |
+| prod | `prod` | `tasky-prod` | values + gcp + `values-prod.yaml` | 2+ pods, PodDisruptionBudget | Merge `qa` into `prod`, then approve |
 
 qa and prod start with `tag: bootstrap` and no digest, so their pods sit in `ImagePullBackOff` until you promote (Stage 7b).
 That is expected.
@@ -277,37 +293,40 @@ That is expected.
 - Kyverno blocks a bad pod:
   `kubectl -n tasky-dev run bad --image=nginx:latest` → denied by `disallow-latest-tag` and `restrict-image-registries`.
 - Self-heal: `kubectl -n tasky-dev scale deploy tasky-frontend --replicas=3`; ArgoCD puts it back to 1 within a few minutes.
-- GitOps rollback: `git revert <deploy commit> && git push`; ArgoCD rolls back to the previous digest.
+- GitOps rollback: `git revert <deploy commit>` on `dev` and push; ArgoCD rolls dev back to the previous digest.
 
 ---
 
 ## Stage 7b (intermediate): Promote dev → QA → prod
 
-**Build once, deploy many.** CI builds and attests each image one time. Promotion only copies the image
-tag and `sha256:` digests from one environment's values file to the next and commits; ArgoCD does the rest.
+**Build once, deploy many.** CI builds and attests each image one time, on `dev`. You promote by merging
+`dev` into `qa`, then `qa` into `prod`. The merge brings the code plus the previous environment's values file;
+the **Promote** workflow then copies its image tag and `sha256:` digests into this branch's own values file
+and commits. ArgoCD does the rest.
 Because the digest never changes, the image you tested in QA is byte-for-byte the one in prod, and its
 Binary Authorization attestation is still valid.
 
 One-time setup in GitHub > Settings > **Environments**:
 1. Create `qa` (no rules needed) and `prod`.
-2. On `prod`: tick **Required reviewers** and add yourself. Optionally restrict deployment branches to `main`.
+2. On `prod`: tick **Required reviewers** and add yourself. Under **Deployment branches**, allow only `prod`.
 
 Promote:
-1. Actions > **Promote** > Run workflow > target `qa`. The job copies dev's images into `values-qa.yaml`.
+1. Open a PR from `dev` into `qa` (Pull requests > New > base `qa`, compare `dev`). All gates run on it. Merge it.
+   Promote runs on `qa` and copies dev's images into `values-qa.yaml`.
 2. Test QA: `kubectl -n tasky-qa port-forward svc/tasky-frontend 8081:80` and open http://localhost:8081.
-3. Actions > **Promote** > Run workflow > target `prod`. The run pauses with "Waiting for review";
+3. Open a PR from `qa` into `prod` and merge it. The Promote run on `prod` pauses with "Waiting for review";
    click **Review deployments** > `prod` > **Approve and deploy**.
 
 **Verify**
-- Git log shows `deploy(qa): promote tasky abc1234 from dev`, then `deploy(prod): promote tasky abc1234 from qa`.
+- `git log origin/qa` shows `deploy(qa): promote tasky abc1234 from dev`; `git log origin/prod` shows `deploy(prod): promote tasky abc1234 from qa`.
 - Same digest in all three:
   ```bash
   for e in dev qa prod; do kubectl -n tasky-$e get deploy tasky-backend -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'; done
   ```
 - `kubectl -n tasky-prod get pdb,hpa` shows PodDisruptionBudgets and an HPA with min 2.
 - The repo's **Deployments** page shows which commit is live in dev, qa and prod.
-- Try promoting to prod before qa has an image: the job fails with "qa has no CI-built, digest-pinned images yet".
-- Roll back prod only: `git revert <the deploy(prod) commit> && git push`.
+- Merge into `prod` before qa has an image: Promote only prints the notice "qa has no CI-built, digest-pinned images yet" and changes nothing.
+- Roll back prod only: on the `prod` branch, `git revert <the deploy(prod) commit>` and push (or open a revert PR).
 
 ---
 
@@ -405,7 +424,8 @@ soft-deleted for 30 days, so `terraform apply` can fail with "already exists". E
 | `kubectl` times out | Your IP changed; update `authorized_cidr` and `terraform apply` |
 | Pods `ImagePullBackOff` right after installing ArgoCD | That environment has no image yet (its values file still says `bootstrap`): dev needs Stage 5, qa and prod need Stage 7b |
 | Promote job "Waiting for review" forever | Approve it: open the run > **Review deployments**. Required reviewers are set on the `prod` environment |
-| Promote or deploy commit rejected on push | Branch protection blocks `github-actions` from pushing to `main`; allow it as a bypass actor, or switch the commit step to open a PR |
+| Promote or deploy commit rejected on push | Branch protection on `dev`, `qa` or `prod` blocks `github-actions`; allow it as a bypass actor |
+| Merged into `qa` but QA did not change | Check Actions > Promote on `qa`. If dev had no built image yet, it only printed a notice; merge again after dev deploys |
 | GitHub auth step: `Permission 'iam.serviceAccounts.getAccessToken' denied` | `github_repo` in tfvars must match `owner/repo` exactly (case-sensitive) |
 | Pod refused by Binary Authorization | `kubectl get events -n <ns>`; check the image is a digest that CI attested, or allow-list a third-party image |
 | `Error 403: ... API has not been used` | Wait 1-2 minutes after `terraform apply` enables APIs, then retry |

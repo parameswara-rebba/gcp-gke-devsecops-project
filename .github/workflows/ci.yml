@@ -8,15 +8,18 @@ name: CI (GCP)
 #   iac-policy ───┘                                                                   (Binary Authorization
 #                                                                                       checks the attestation)
 #
-# Environments: this pipeline deploys to DEV only (helm/tasky/values-dev.yaml -> namespace tasky-dev).
-# QA and PROD get the same, already-attested digests through .github/workflows/promote.yml.
+# Branch per environment:   feature PR -> dev -> (PR) qa -> (PR) prod
+#   dev  branch: this pipeline builds, attests and pins digests in values-dev.yaml -> ArgoCD tasky-dev
+#   qa   branch: merging dev into qa runs promote.yml, which copies dev's digests  -> ArgoCD tasky-qa
+#   prod branch: merging qa into prod runs promote.yml (waits for approval)        -> ArgoCD tasky-prod
+# Images are built once (on dev). PRs into any of the three branches run every gate.
 #
 # Repo variables (Settings > Secrets and variables > Actions > Variables), all from `terraform output`:
 #   GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_CI_SA, BINAUTHZ_ATTESTOR, BINAUTHZ_KEY_VERSION
 # No JSON keys: authentication uses Workload Identity Federation (OIDC).
 on:
   push:
-    branches: [main]
+    branches: [dev]
     paths-ignore:   # deploy/promote commits only change these files and must not retrigger CI
       - helm/tasky/values-gcp.yaml
       - helm/tasky/values-dev.yaml
@@ -204,7 +207,7 @@ jobs:
           name: sbom-${{ matrix.component }}
           path: sbom-${{ matrix.component }}.json
 
-      # ---- everything below only runs on main, after every gate above is green ----
+      # ---- everything below only runs on a push to dev, after every gate above is green ----
       - name: Authenticate to Google Cloud (keyless)
         if: github.event_name == 'push'
         uses: google-github-actions/auth@v2
@@ -230,7 +233,7 @@ jobs:
             --attestor="${{ vars.BINAUTHZ_ATTESTOR }}" \
             --keyversion="${{ vars.BINAUTHZ_KEY_VERSION }}"
 
-  # ---------------- GitOps: deploy to DEV through ArgoCD ----------------
+  # ---------------- GitOps: deploy to DEV (dev branch) through ArgoCD ----------------
   gitops-bump:
     needs: build-scan-push-attest
     if: github.event_name == 'push' && !failure() && !cancelled()
@@ -264,5 +267,5 @@ jobs:
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git commit -am "deploy(dev): tasky ${GITHUB_SHA::7}" || { echo "nothing to commit"; exit 0; }
-          git pull --rebase origin main
-          git push
+          git pull --rebase origin dev
+          git push origin HEAD:dev

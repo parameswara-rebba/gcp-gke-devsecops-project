@@ -1,36 +1,32 @@
 name: Promote
 
-# Moves the EXACT images (same tag, same sha256 digests) one step up:  dev -> qa -> prod.
+# Branch per environment:  dev  ->  qa  ->  prod
+# Promote by merging a pull request: dev into qa, then qa into prod.
+# The merge brings the previous environment's values file along; this workflow then copies its
+# EXACT images (same tag, same sha256 digests) into this branch's own values file and commits.
 # Nothing is rebuilt, so what you tested is what ships, and the Binary Authorization
-# attestation CI made for those digests is still valid.
+# attestation CI made for those digests is still valid. ArgoCD then syncs tasky-qa / tasky-prod.
 #
-# Run it: Actions > Promote > Run workflow > target = qa (or prod).
-# Approval gate: Settings > Environments > "prod" > Required reviewers = you.
-# The job then pauses until a reviewer clicks "Approve and deploy".
+# Approval gate: Settings > Environments > "prod" > Required reviewers.
+# The prod job pauses until a reviewer clicks "Approve and deploy".
 on:
-  workflow_dispatch:
-    inputs:
-      target:
-        description: Environment to promote into (qa takes dev's images, prod takes qa's)
-        type: choice
-        options: [qa, prod]
-        required: true
+  push:
+    branches: [qa, prod]
+  workflow_dispatch: {}   # re-run by hand on the qa or prod branch
 
 permissions:
   contents: write
 
 jobs:
   promote:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref_name == 'qa' || github.ref_name == 'prod'
     runs-on: ubuntu-latest
-    environment: ${{ inputs.target }}
-    concurrency: gitops       # never race the dev deploy commit
+    environment: ${{ github.ref_name }}
+    concurrency: promote-${{ github.ref_name }}
     env:
-      TARGET: ${{ inputs.target }}
+      TARGET: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: main
       - name: Copy tag + digests from the previous environment
         id: copy
         run: |
@@ -38,7 +34,6 @@ jobs:
           case "$TARGET" in
             qa)   SOURCE=dev ;;
             prod) SOURCE=qa ;;
-            *)    echo "unknown target $TARGET"; exit 1 ;;
           esac
           SRC="helm/tasky/values-$SOURCE.yaml"
           DST="helm/tasky/values-$TARGET.yaml"
@@ -46,13 +41,15 @@ jobs:
           BE=$(yq '.backend.image.digest' "$SRC")
           FE=$(yq '.frontend.image.digest' "$SRC")
           if [ "$TAG" = "bootstrap" ] || [[ "$BE" != sha256:* ]] || [[ "$FE" != sha256:* ]]; then
-            echo "::error::$SOURCE has no CI-built, digest-pinned images yet. Deploy to $SOURCE first."
-            exit 1
+            echo "::notice::$SOURCE has no CI-built, digest-pinned images yet, so there is nothing to promote. Deploy to $SOURCE first, then merge $SOURCE into $TARGET."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           TAG="$TAG" BE="$BE" FE="$FE" yq -i '
             .image.tag = strenv(TAG) |
             .backend.image.digest = strenv(BE) |
             .frontend.image.digest = strenv(FE)' "$DST"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           {
@@ -62,7 +59,9 @@ jobs:
             echo "- frontend: \`$FE\`"
           } >> "$GITHUB_STEP_SUMMARY"
           git diff
-      - name: Commit (ArgoCD syncs tasky-${{ inputs.target }})
+      # Pushes made with GITHUB_TOKEN never trigger workflows, so this commit cannot loop.
+      - name: Commit (ArgoCD syncs tasky-${{ github.ref_name }})
+        if: steps.copy.outputs.changed == 'true'
         env:
           SOURCE: ${{ steps.copy.outputs.source }}
           TAG: ${{ steps.copy.outputs.tag }}
@@ -70,5 +69,5 @@ jobs:
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git commit -am "deploy($TARGET): promote tasky ${TAG::7} from $SOURCE" || { echo "$TARGET already runs ${TAG::7}"; exit 0; }
-          git pull --rebase origin main
-          git push
+          git pull --rebase origin "$TARGET"
+          git push origin "HEAD:$TARGET"

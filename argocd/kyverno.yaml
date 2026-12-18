@@ -45,7 +45,7 @@ spec:
   project: default
   source:
     repoURL: https://github.com/<your-github-user>/<your-repo>.git
-    targetRevision: main
+    targetRevision: prod   # cluster-wide policies follow the prod branch
     path: policies/kyverno
   destination:
     server: https://kubernetes.default.svc

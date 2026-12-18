@@ -1,5 +1,5 @@
-# PROD (namespace tasky-prod): gets the exact images that passed in qa.
-# Changed only by the "Promote" workflow (target: prod), which waits for a reviewer's approval
+# PROD (branch prod, namespace tasky-prod): gets the exact images that passed in qa.
+# Changed by the "Promote" workflow when you merge qa into the prod branch; it waits for a reviewer's approval
 # on the GitHub "prod" environment. Do not edit the image lines by hand.
 environment: prod
 image:
